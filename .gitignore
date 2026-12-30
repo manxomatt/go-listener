@@ -1,0 +1,13 @@
+# Compiled binaries
+go-listener
+go-listener-linux-amd64
+go-listener-linux-arm64
+*.exe
+
+# Environment configuration
+.env
+
+# OS / IDE files
+.DS_Store
+.idea/
+.vscode/
