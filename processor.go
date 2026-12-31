@@ -150,7 +150,7 @@ func (p *Processor) StatsSnapshot() map[string]uint64 {
 // ProcessBatch processes an array of RawLocPayload items just like listener.php / listener_mod.php
 func (p *Processor) ProcessBatch(ctx context.Context, items []RawLocPayload) {
 	now := time.Now().UTC()
-	dtServer := now.Format(TimeFormat)
+	dtServer := now.In(p.cfg.Loc()).Format(TimeFormat)
 
 	for _, raw := range items {
 		if strings.TrimSpace(raw.IMEI) == "" {
@@ -260,11 +260,12 @@ func (p *Processor) InsertDBLoc(ctx context.Context, loc LocData, now time.Time)
 		return nil
 	}
 
-	// 5. Adjust GPS time using object's time_adj setting
+	// 5. Adjust GPS time using object's time_adj setting, then convert UTC -> configured TIMEZONE
 	loc.DtTracker = AdjustObjectTime(loc.DtTracker, locPrev.TimeAdj)
+	loc.DtTracker = ConvertUTCToLocation(loc.DtTracker, p.cfg.Loc())
 
 	// 6. Merge params only if dt_tracker is newer or equal
-	isNewerOrEqual := CompareTrackerTime(loc.DtTracker, locPrev.DtTracker) >= 0
+	isNewerOrEqual := CompareTrackerTimeInLocation(loc.DtTracker, locPrev.DtTracker, p.cfg.Loc()) >= 0
 	var sensors []ObjectSensor
 
 	if isNewerOrEqual {
@@ -342,7 +343,7 @@ func (p *Processor) InsertDBLoc(ctx context.Context, loc LocData, now time.Time)
 
 		// 9. Trigger check_events if coordinates are non-zero
 		if loc.Lat != 0 && loc.Lng != 0 {
-			if CompareTrackerTime(loc.DtTracker, locPrev.DtTracker) >= 0 {
+			if CompareTrackerTimeInLocation(loc.DtTracker, locPrev.DtTracker, p.cfg.Loc()) >= 0 {
 				p.ForwardCheckEvents(loc, &locPrev, true, true, false)
 			} else {
 				p.ForwardCheckEvents(loc, nil, false, false, false)
@@ -387,8 +388,8 @@ func (p *Processor) InsertDBNoLoc(ctx context.Context, loc LocData, now time.Tim
 	loc.Speed = locPrev.Speed
 
 	if loc.Speed > 0 {
-		if tTracker, ok := ParseTrackerTime(loc.DtTracker); ok {
-			if now.UTC().Unix()-tTracker.Unix() >= 150 {
+		if tTracker, ok := ParseTimeInLocation(loc.DtTracker, p.cfg.Loc()); ok {
+			if now.Unix()-tTracker.Unix() >= 150 {
 				loc.Speed = 0
 			}
 		}
@@ -453,6 +454,8 @@ func (p *Processor) InsertDBImgLoc(ctx context.Context, loc LocData) error {
 		loc.Angle = locPrev.Angle
 		loc.Speed = locPrev.Speed
 	}
+
+	loc.DtTracker = ConvertUTCToLocation(loc.DtTracker, p.cfg.Loc())
 
 	imgFile := fmt.Sprintf("%s_%s.jpg", loc.IMEI, loc.DtServer)
 	imgFile = strings.ReplaceAll(imgFile, "-", "")
@@ -531,8 +534,8 @@ func (p *Processor) InsertDBObjectData(ctx context.Context, loc LocData) error {
 	paramsJSON, _ := json.Marshal(loc.Params)
 
 	if p.cfg.NewTableStructure {
-		q := `INSERT INTO gs_object_data (imei, dt_server, dt_tracker, lat, lng, altitude, angle, speed, params)
-		      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		q := `INSERT INTO gs_object_data (imei, dt_server, dt_tracker, lat, lng, altitude, angle, speed, params, created_at, updated_at)
+		      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`
 		_, err := p.db.ExecContext(ctx, q,
 			loc.IMEI, loc.DtServer, loc.DtTracker,
 			loc.Lat, loc.Lng, loc.Altitude, loc.Angle, loc.Speed, string(paramsJSON),
@@ -556,10 +559,11 @@ func (p *Processor) InsertDBStatus(ctx context.Context, loc LocData, locPrev Obj
 		return nil
 	}
 
-	dtLastStop := ParseUnixOrZero(locPrev.DtLastStop)
-	dtLastIdle := ParseUnixOrZero(locPrev.DtLastIdle)
-	dtLastMove := ParseUnixOrZero(locPrev.DtLastMove)
-	dtServerSec := ParseUnixOrZero(loc.DtServer)
+	tzLoc := p.cfg.Loc()
+	dtLastStop := ParseUnixInLocation(locPrev.DtLastStop, tzLoc)
+	dtLastIdle := ParseUnixInLocation(locPrev.DtLastIdle, tzLoc)
+	dtLastMove := ParseUnixInLocation(locPrev.DtLastMove, tzLoc)
+	dtServerSec := ParseUnixInLocation(loc.DtServer, tzLoc)
 
 	if loc.LocValid == 1 {
 		if (dtLastStop <= 0 || dtLastStop < dtLastMove) && loc.Speed == 0 {
@@ -650,12 +654,13 @@ func (p *Processor) InsertDBOdoEngh(ctx context.Context, loc LocData, locPrev Ob
 			curAcc := fmt.Sprintf("%v", loc.Params[accParam])
 			if prevAcc == "1" && curAcc == "1" {
 				var tCur, tPrev int64
+				tzLoc := p.cfg.Loc()
 				if loc.LocValid == 1 {
-					tCur = ParseUnixOrZero(loc.DtTracker)
-					tPrev = ParseUnixOrZero(locPrev.DtTracker)
+					tCur = ParseUnixInLocation(loc.DtTracker, tzLoc)
+					tPrev = ParseUnixInLocation(locPrev.DtTracker, tzLoc)
 				} else {
-					tCur = ParseUnixOrZero(loc.DtServer)
-					tPrev = ParseUnixOrZero(locPrev.DtServer)
+					tCur = ParseUnixInLocation(loc.DtServer, tzLoc)
+					tPrev = ParseUnixInLocation(locPrev.DtServer, tzLoc)
 				}
 				if tCur > 0 && tPrev > 0 {
 					diff := tCur - tPrev
@@ -722,8 +727,8 @@ func (p *Processor) InsertDBDTC(ctx context.Context, loc LocData) error {
 			continue
 		}
 		var count int
-		qCheck := `SELECT COUNT(*) FROM gs_dtc_data WHERE imei=? AND code=? AND dt_server > DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)`
-		if err := p.db.QueryRowContext(ctx, qCheck, loc.IMEI, code).Scan(&count); err == nil && count == 0 {
+		qCheck := `SELECT COUNT(*) FROM gs_dtc_data WHERE imei=? AND code=? AND dt_server > ?`
+		if err := p.db.QueryRowContext(ctx, qCheck, loc.IMEI, code, p.cfg.DateSubStr(1)).Scan(&count); err == nil && count == 0 {
 			addr := p.GeocoderGetAddress(ctx, loc.Lat, loc.Lng)
 			qIns := `INSERT INTO gs_dtc_data (dt_server, dt_tracker, imei, code, lat, lng, address) VALUES (?, ?, ?, ?, ?, ?, ?)`
 			_, _ = p.db.ExecContext(ctx, qIns, loc.DtServer, loc.DtTracker, loc.IMEI, code, loc.Lat, loc.Lng, addr)
@@ -913,8 +918,12 @@ func (p *Processor) ForwardCheckEvents(loc LocData, locPrev *ObjectRow, locEvent
 }
 
 func CompareTrackerTime(dt1, dt2 string) int {
-	t1, ok1 := ParseTrackerTime(dt1)
-	t2, ok2 := ParseTrackerTime(dt2)
+	return CompareTrackerTimeInLocation(dt1, dt2, time.UTC)
+}
+
+func CompareTrackerTimeInLocation(dt1, dt2 string, loc *time.Location) int {
+	t1, ok1 := ParseTimeInLocation(dt1, loc)
+	t2, ok2 := ParseTimeInLocation(dt2, loc)
 	if !ok1 && !ok2 {
 		return 0
 	}
@@ -934,7 +943,11 @@ func CompareTrackerTime(dt1, dt2 string) int {
 }
 
 func ParseUnixOrZero(dt string) int64 {
-	if t, ok := ParseTrackerTime(dt); ok {
+	return ParseUnixInLocation(dt, time.UTC)
+}
+
+func ParseUnixInLocation(dt string, loc *time.Location) int64 {
+	if t, ok := ParseTimeInLocation(dt, loc); ok {
 		return t.Unix()
 	}
 	return 0

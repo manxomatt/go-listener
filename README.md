@@ -82,3 +82,53 @@ Hasil build berupa 1 file binary mandiri `go-listener-linux-amd64` (tanpa butuh 
    ```bash
    curl http://127.0.0.1:8090/health
    ```
+
+---
+
+## Cara Build & Deploy di Windows (Installer + Windows Service `gsi-listener`)
+
+Aplikasi ini mendukung mode **Windows Service native** (tanpa butuh NSSM). Saat dijalankan oleh Windows Service Control Manager (SCM), aplikasi otomatis mengubah working directory ke folder instalasi, membaca `.env` di folder tersebut, dan menulis log ke `logs\gsi-listener.log`.
+
+### 1. Build Installer Windows (`.exe`)
+
+Membutuhkan **NSIS (`makensis`)** (di macOS: `brew install nsis`, di Ubuntu: `sudo apt install nsis`, di Windows: install NSIS).
+
+```bash
+cd go-listener
+make build-windows-installer
+```
+
+Hasil build:
+- `go-listener-windows-amd64.exe` (binary aplikasi)
+- `gsi-listener-setup-windows-amd64.exe` (installer Windows)
+
+### 2. Instalasi di Server Windows
+
+1. Jalankan `gsi-listener-setup-windows-amd64.exe` sebagai **Administrator** (mendukung silent install dengan `/S`).
+2. Installer akan:
+   - Menginstal binary ke `C:\Program Files\GSI Listener\gsi-listener.exe`.
+   - Membuat file konfigurasi `C:\Program Files\GSI Listener\.env` dari `.env.example` (jika `.env` sudah ada saat upgrade, file lama tidak ditimpa).
+   - Mendaftarkan Windows Service bernama **`gsi-listener`** dengan tipe startup **Automatic** dan auto-restart saat terjadi error.
+   - Langsung menjalankan service **`gsi-listener`**.
+3. Sesuaikan konfigurasi database & listener di `C:\Program Files\GSI Listener\.env` (tersedia juga shortcut di Start Menu → **GSI Listener**), lalu restart service:
+   ```cmd
+   sc stop gsi-listener
+   sc start gsi-listener
+   ```
+
+### 3. Pengelolaan Service & Log di Windows
+
+```cmd
+:: Cek status service
+sc query gsi-listener
+
+:: Stop / Start service
+sc stop gsi-listener
+sc start gsi-listener
+
+:: Cek endpoint health
+curl http://127.0.0.1:8090/health
+```
+
+- **Log service**: `C:\Program Files\GSI Listener\logs\gsi-listener.log` (bisa diubah melalui `LOG_FILE` di `.env`).
+- **Uninstall**: Melalui **Apps & Features / Control Panel** atau shortcut **Uninstall GSI GPS Listener** di Start Menu (service `gsi-listener` otomatis dihentikan dan dihapus).

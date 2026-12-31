@@ -238,7 +238,7 @@ func (n *Notifier) SendEmailQueue(ctx context.Context, email, subject, message s
 		nr = "1"
 	}
 	q := `INSERT INTO gs_email_queue (dt_email, email, subject, message, no_reply) VALUES (?, ?, ?, ?, ?)`
-	_, err := n.db.ExecContext(ctx, q, time.Now().UTC().Format(TimeFormat), email, subject, message, nr)
+	_, err := n.db.ExecContext(ctx, q, n.cfg.NowStr(), email, subject, message, nr)
 	return err == nil
 }
 
@@ -248,7 +248,7 @@ func (n *Notifier) SendWebhookQueue(ctx context.Context, webhookURL string) bool
 		return false
 	}
 	q := `INSERT INTO gs_webhook_queue (dt_webhook, webhook_url) VALUES (?, ?)`
-	_, err := n.db.ExecContext(ctx, q, time.Now().UTC().Format(TimeFormat), webhookURL)
+	_, err := n.db.ExecContext(ctx, q, n.cfg.NowStr(), webhookURL)
 	return err == nil
 }
 
@@ -279,14 +279,14 @@ func (n *Notifier) SendPushQueue(ctx context.Context, identifier, pushType, mess
 		return false
 	}
 	q := `INSERT INTO gs_push_queue (dt_push, identifier, type, message) VALUES (?, ?, ?, ?)`
-	_, err := n.db.ExecContext(ctx, q, time.Now().UTC().Format(TimeFormat), identifier, pushType, message)
+	_, err := n.db.ExecContext(ctx, q, n.cfg.NowStr(), identifier, pushType, message)
 	return err == nil
 }
 
 // SendSMSHTTPQueue replicates sendSMSHTTPQueue() from tools/sms.php
 func (n *Notifier) SendSMSHTTPQueue(ctx context.Context, gatewayURL, filter, number, message string) bool {
 	q := `INSERT INTO gs_sms_queue (dt_sms, gateway_url, filter, number, message) VALUES (?, ?, ?, ?, ?)`
-	_, err := n.db.ExecContext(ctx, q, time.Now().UTC().Format(TimeFormat), gatewayURL, filter, number, message)
+	_, err := n.db.ExecContext(ctx, q, n.cfg.NowStr(), gatewayURL, filter, number, message)
 	return err == nil
 }
 
@@ -362,7 +362,7 @@ func (n *Notifier) SendSMSAPP(ctx context.Context, identifier, filter, numberCSV
 		filters = strings.Split(filter, ",")
 	}
 
-	dtSMS := time.Now().UTC().Format(TimeFormat)
+	dtSMS := n.cfg.NowStr()
 	q := `INSERT INTO gs_sms_gateway_app (dt_sms, identifier, number, message) VALUES (?, ?, ?, ?)`
 	sent := 0
 	for i, rawNum := range numbers {
@@ -460,7 +460,7 @@ func (n *Notifier) UpdateUserUsage(ctx context.Context, userID, login, email, sm
 		return
 	}
 
-	date := time.Now().UTC().Format("2006-01-02")
+	date := n.cfg.TodayStr()
 	var usageID int64
 	if err := n.db.QueryRowContext(ctx,
 		`SELECT usage_id FROM gs_user_usage WHERE user_id=? AND dt_usage=? LIMIT 1`,
@@ -475,7 +475,7 @@ func (n *Notifier) UpdateUserUsage(ctx context.Context, userID, login, email, sm
 
 // ConvUserIDTimezone replicates convUserIDTimezone($user_id, $dt) from func/fn_common.php
 func (n *Notifier) ConvUserIDTimezone(ctx context.Context, userID int, dt string) string {
-	if _, ok := ParseTrackerTime(dt); !ok {
+	if _, ok := ParseTimeInLocation(dt, n.cfg.Loc()); !ok {
 		return dt
 	}
 	var tz, dst, dstStart, dstEnd sql.NullString
@@ -483,7 +483,7 @@ func (n *Notifier) ConvUserIDTimezone(ctx context.Context, userID int, dt string
 	if err := n.db.QueryRowContext(ctx, q, userID).Scan(&tz, &dst, &dstStart, &dstEnd); err != nil {
 		return dt
 	}
-	return ApplyUserTimezone(dt, tz.String, dst.String, dstStart.String, dstEnd.String)
+	return ApplyUserTimezoneFromLocation(dt, n.cfg.Loc(), tz.String, dst.String, dstStart.String, dstEnd.String)
 }
 
 // SendObjectGPRSCommand replicates sendObjectGPRSCommand() from func/fn_common.php
@@ -523,7 +523,7 @@ func (n *Notifier) SendObjectGPRSCommand(ctx context.Context, userID int, imei, 
 		_, err := n.db.ExecContext(ctx,
 			`INSERT INTO gs_object_cmd_exec (user_id, dt_cmd, imei, name, gateway, type, cmd, status)
 			 VALUES (?, ?, ?, ?, 'gprs', ?, ?, '0')`,
-			userID, time.Now().UTC().Format(TimeFormat), imei, name, cmdType, cmd,
+			userID, n.cfg.NowStr(), imei, name, cmdType, cmd,
 		)
 		if err == nil {
 			inserted = true
@@ -610,7 +610,7 @@ func (n *Notifier) SendObjectSMSCommand(ctx context.Context, userID int, imei, n
 		_, _ = n.db.ExecContext(ctx,
 			`INSERT INTO gs_object_cmd_exec (user_id, dt_cmd, imei, name, gateway, type, cmd, status)
 			 VALUES (?, ?, ?, ?, 'sms', 'ascii', ?, '1')`,
-			userID, time.Now().UTC().Format(TimeFormat), imei, name, cmd,
+			userID, n.cfg.NowStr(), imei, name, cmd,
 		)
 		n.UpdateUserUsage(ctx, userID, 0, 0, 1, 0)
 		return true

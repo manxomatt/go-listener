@@ -27,6 +27,23 @@ type Metrics struct {
 }
 
 func main() {
+	if err := runEntrypoint(); err != nil {
+		log.Fatalf("[FATAL] %v", err)
+	}
+}
+
+func runConsole() error {
+	stopCh := make(chan struct{})
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigChan
+		close(stopCh)
+	}()
+	return runServer(stopCh)
+}
+
+func runServer(stopCh <-chan struct{}) error {
 	cfg := LoadConfig()
 
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?charset=utf8mb4&parseTime=false&interpolateParams=true&timeout=5s&readTimeout=10s&writeTimeout=10s&sql_mode=%%27%%27",
@@ -34,7 +51,7 @@ func main() {
 
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to open MySQL connection: %v", err)
+		return fmt.Errorf("failed to open MySQL connection: %w", err)
 	}
 	defer db.Close()
 
@@ -168,6 +185,7 @@ func main() {
 			"points_queued":     atomic.LoadUint64(&metrics.PointsQueued),
 			"points_processed":  atomic.LoadUint64(&metrics.PointsProcessed),
 			"queue_overflow":    atomic.LoadUint64(&metrics.QueueDropped),
+			"timezone":          cfg.Timezone,
 			"trace_imeis":       cfg.TraceIMEIs,
 			"use_native_events": cfg.UseNativeEvents,
 			"processor_stats":   processor.StatsSnapshot(),
@@ -191,19 +209,21 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	// Graceful shutdown for Linux systemd (SIGINT, SIGTERM)
-	stopChan := make(chan os.Signal, 1)
-	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
-
+	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("[INFO] Go GPS Listener listening on %s (workers=%d, new_table_structure=%v, rollover_fix=%v, native_events=%v, service_scheduler=%v, trace_imeis=%q)",
-			cfg.ListenAddr, cfg.WorkerConcurrency, cfg.NewTableStructure, cfg.Enable1024WeekRollover, cfg.UseNativeEvents, cfg.EnableServiceScheduler, cfg.TraceIMEIs)
+		log.Printf("[INFO] Go GPS Listener listening on %s (timezone=%s, workers=%d, new_table_structure=%v, rollover_fix=%v, native_events=%v, service_scheduler=%v, trace_imeis=%q)",
+			cfg.ListenAddr, cfg.Timezone, cfg.WorkerConcurrency, cfg.NewTableStructure, cfg.Enable1024WeekRollover, cfg.UseNativeEvents, cfg.EnableServiceScheduler, cfg.TraceIMEIs)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("[FATAL] HTTP server error: %v", err)
+			errCh <- fmt.Errorf("HTTP server error: %w", err)
 		}
 	}()
 
-	<-stopChan
+	var serveErr error
+	select {
+	case <-stopCh:
+	case serveErr = <-errCh:
+		log.Printf("[ERROR] %v", serveErr)
+	}
 	log.Println("[INFO] Shutting down HTTP server, scheduler, and draining GPS queue...")
 
 	schedCancel()
@@ -216,4 +236,5 @@ func main() {
 	wg.Wait()
 	serviceHandler.Wait()
 	log.Println("[INFO] All queued GPS locations and service jobs finished. Goodbye!")
+	return serveErr
 }

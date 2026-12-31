@@ -40,15 +40,35 @@ func FormatCoord(v float64) float64 {
 
 // ParseTrackerTime parses "YYYY-MM-DD HH:MM:SS" in UTC
 func ParseTrackerTime(dt string) (time.Time, bool) {
+	return ParseTimeInLocation(dt, time.UTC)
+}
+
+// ParseTimeInLocation parses "YYYY-MM-DD HH:MM:SS" in the specified location (defaults to UTC)
+func ParseTimeInLocation(dt string, loc *time.Location) (time.Time, bool) {
 	dt = strings.TrimSpace(dt)
 	if dt == "" || dt == "0000-00-00 00:00:00" {
 		return time.Time{}, false
 	}
-	t, err := time.ParseInLocation(TimeFormat, dt, time.UTC)
+	if loc == nil {
+		loc = time.UTC
+	}
+	t, err := time.ParseInLocation(TimeFormat, dt, loc)
 	if err != nil || t.Unix() <= 0 {
 		return time.Time{}, false
 	}
 	return t, true
+}
+
+// ConvertUTCToLocation converts a UTC "YYYY-MM-DD HH:MM:SS" string to the target location.
+func ConvertUTCToLocation(dt string, loc *time.Location) string {
+	if loc == nil || loc == time.UTC {
+		return dt
+	}
+	t, ok := ParseTimeInLocation(dt, time.UTC)
+	if !ok {
+		return dt
+	}
+	return t.In(loc).Format(TimeFormat)
 }
 
 // Apply1024WeekRollover replicates listener_mod.php GPS week rollover fix (adds 1024 weeks if timestamp is too old)
@@ -591,7 +611,13 @@ func IsDateInRange(dt, start, end string) bool {
 
 // ApplyUserTimezone applies gs_users.timezone and optional DST to a UTC datetime string
 func ApplyUserTimezone(dt, tz, dst, dstStart, dstEnd string) string {
-	t, ok := ParseTrackerTime(dt)
+	return ApplyUserTimezoneFromLocation(dt, time.UTC, tz, dst, dstStart, dstEnd)
+}
+
+// ApplyUserTimezoneFromLocation converts a datetime string stored in srcLoc back to UTC first,
+// then applies gs_users.timezone and optional DST to avoid double-offsetting when TIMEZONE != UTC.
+func ApplyUserTimezoneFromLocation(dt string, srcLoc *time.Location, tz, dst, dstStart, dstEnd string) string {
+	t, ok := ParseTimeInLocation(dt, srcLoc)
 	if !ok {
 		return dt
 	}

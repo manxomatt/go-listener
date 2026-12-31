@@ -73,7 +73,7 @@ func (s *ServiceHandler) SetBaseContext(ctx context.Context) {
 
 func (s *ServiceHandler) recordLastRun(name string) {
 	s.mu.Lock()
-	s.lastRuns[name] = time.Now().UTC().Format(TimeFormat)
+	s.lastRuns[name] = s.cfg.NowStr()
 	s.mu.Unlock()
 }
 
@@ -168,12 +168,33 @@ func (s *ServiceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var payload servicePostPayload
-	if len(body) > 0 {
-		_ = json.Unmarshal(body, &payload)
+	trimmedBody := bytes.TrimSpace(body)
+	if len(trimmedBody) > 0 {
+		if trimmedBody[0] == '{' {
+			_ = json.Unmarshal(trimmedBody, &payload)
+		}
+		// Fallback to application/x-www-form-urlencoded (standard PHP $_POST from GPS-Server.exe)
+		if payload.Key == "" && payload.Op == "" {
+			if vals, parseErr := url.ParseQuery(string(trimmedBody)); parseErr == nil {
+				payload.Key = vals.Get("key")
+				payload.Op = vals.Get("op")
+				payload.IMEI = vals.Get("imei")
+				payload.CmdID = FlexString(vals.Get("cmd_id"))
+				payload.Status = FlexString(vals.Get("status"))
+				if vals.Has("re_hex") {
+					v := FlexString(vals.Get("re_hex"))
+					payload.ReHex = &v
+				}
+			}
+		}
 	}
 
-	if s.cfg.HWKey != payload.Key {
-		atomic.AddUint64(&s.stats.AuthFailures, 1)
+	if strings.TrimSpace(s.cfg.HWKey) != strings.TrimSpace(payload.Key) {
+		fails := atomic.AddUint64(&s.stats.AuthFailures, 1)
+		if fails <= 5 || fails%100 == 0 {
+			log.Printf("[WARN] s_service auth failure #%d: op=%q content_type=%q received_key_len=%d configured_key_len=%d",
+				fails, payload.Op, r.Header.Get("Content-Type"), len(strings.TrimSpace(payload.Key)), len(strings.TrimSpace(s.cfg.HWKey)))
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("Incorrect hardware key."))
@@ -592,7 +613,8 @@ func (s *ServiceHandler) RunService12H(ctx context.Context) {
 // =========================================================================
 
 func (s *ServiceHandler) serviceClearCounters(ctx context.Context) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM gs_users WHERE dt_usage_d < UTC_DATE()`)
+	today := s.cfg.TodayStr()
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM gs_users WHERE dt_usage_d < ?`, today)
 	if err != nil {
 		return
 	}
@@ -605,7 +627,6 @@ func (s *ServiceHandler) serviceClearCounters(ctx context.Context) {
 	}
 	_ = rows.Close()
 
-	today := time.Now().UTC().Format("2006-01-02")
 	for _, uid := range userIDs {
 		_, _ = s.db.ExecContext(ctx,
 			`UPDATE gs_users SET usage_email_daily_cnt=0, usage_sms_daily_cnt=0, usage_api_daily_cnt=0, dt_usage_d=? WHERE id=?`,
@@ -624,7 +645,7 @@ func (s *ServiceHandler) serviceEvents(ctx context.Context) {
 		       lat, lng, altitude, angle, speed, loc_valid, params,
 		       CAST(dt_last_stop AS CHAR), CAST(dt_last_idle AS CHAR), CAST(dt_last_move AS CHAR)
 		FROM gs_objects
-		WHERE dt_server > DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)`)
+		WHERE dt_server > ?`, s.cfg.DateSubStr(1))
 	if err != nil {
 		return
 	}
@@ -773,10 +794,12 @@ func (s *ServiceHandler) serviceSMSHTTPQueue(ctx context.Context) {
 // =========================================================================
 
 func (s *ServiceHandler) serviceMileageDaily(ctx context.Context) {
+	now := s.cfg.Now()
+	today := now.Format("2006-01-02")
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT imei, mileage_1, mileage_2, mileage_3, mileage_4
 		FROM gs_objects
-		WHERE dt_mileage < UTC_DATE()`)
+		WHERE dt_mileage < ?`, today)
 	if err != nil {
 		return
 	}
@@ -795,9 +818,8 @@ func (s *ServiceHandler) serviceMileageDaily(ctx context.Context) {
 	}
 	_ = rows.Close()
 
-	nowUTC := time.Now().UTC()
-	nowStr := nowUTC.Format(TimeFormat)
-	todayMidnight := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	nowStr := now.Format(TimeFormat)
+	todayMidnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 
 	for _, om := range list {
 		var userID int
@@ -868,7 +890,7 @@ func (s *ServiceHandler) serviceCMDSchedule(ctx context.Context) {
 	}
 	_ = rows.Close()
 
-	nowStr := time.Now().UTC().Format(TimeFormat)
+	nowStr := s.cfg.NowStr()
 	dayKeys := []string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
 
 	dispatchAll := func(sr schedRow) {
@@ -959,7 +981,8 @@ func (s *ServiceHandler) serviceEventService(ctx context.Context) {
 	}
 	_ = rows.Close()
 
-	todayUTC := time.Now().UTC().Truncate(24 * time.Hour)
+	now := s.cfg.Now()
+	todayDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 
 	for _, ed := range events {
 		ud, ok := s.eventEngine.getEventUser(ctx, ed.UserID)
@@ -1019,7 +1042,7 @@ func (s *ServiceHandler) serviceEventService(ctx context.Context) {
 				item.od.Odometer = odo.Float64
 				item.od.EngineHours = engHours.Int64
 
-				nowStr := time.Now().UTC().Format(TimeFormat)
+				nowStr := s.cfg.NowStr()
 				item.loc = EventLoc{
 					IMEI:      item.od.IMEI,
 					DtServer:  nowStr,
@@ -1124,7 +1147,7 @@ func (s *ServiceHandler) serviceEventService(ctx context.Context) {
 
 				if sr.days == "true" && sr.daysLeft == "true" {
 					if tLast, err := time.Parse("2006-01-02", strings.TrimSpace(sr.daysLast)); err == nil {
-						elapsedDays := int(math.Floor(todayUTC.Sub(tLast).Hours() / 24.0))
+						elapsedDays := int(math.Floor(todayDate.Sub(tLast).Hours() / 24.0))
 						daysDiff := sr.daysInterval - elapsedDays
 						if daysDiff <= sr.daysLeftNum {
 							triggered = true
@@ -1168,9 +1191,9 @@ func (s *ServiceHandler) serviceDbBackup(ctx context.Context) {
 		return
 	}
 
-	nowUTC := time.Now().UTC()
-	dtSendStr := nowUTC.Format("2006-01-02") + " " + s.cfg.DBBackupTime + ":00"
-	tSend, okSend := ParseTrackerTime(dtSendStr)
+	now := s.cfg.Now()
+	dtSendStr := now.Format("2006-01-02") + " " + s.cfg.DBBackupTime + ":00"
+	tSend, okSend := ParseTimeInLocation(dtSendStr, s.cfg.Loc())
 	if !okSend {
 		return
 	}
@@ -1179,11 +1202,11 @@ func (s *ServiceHandler) serviceDbBackup(ctx context.Context) {
 	err := s.db.QueryRowContext(ctx, "SELECT `value` FROM gs_system WHERE `key`='DB_BACKUP_TIME_LAST' LIMIT 1").Scan(&lastVal)
 	hasRow := err == nil
 	if hasRow {
-		tLast, okLast := ParseTrackerTime(lastVal.String)
+		tLast, okLast := ParseTimeInLocation(lastVal.String, s.cfg.Loc())
 		if okLast && !tLast.Before(tSend) {
 			return
 		}
-		if nowUTC.Before(tSend) {
+		if now.Before(tSend) {
 			return
 		}
 	}
@@ -1270,7 +1293,7 @@ func (s *ServiceHandler) serviceDbBackup(ctx context.Context) {
 	msg := replacer.Replace(tpl.Message)
 
 	if sent, err := s.notifier.SendEmail(email, subj, msg, false, "database_backup.sql", dump.Bytes()); err == nil && sent > 0 {
-		nowStr := time.Now().UTC().Format(TimeFormat)
+		nowStr := s.cfg.NowStr()
 		if hasRow {
 			_, _ = s.db.ExecContext(ctx, "UPDATE gs_system SET `value`=? WHERE `key`='DB_BACKUP_TIME_LAST'", nowStr)
 		} else {
@@ -1319,22 +1342,26 @@ func (s *ServiceHandler) serviceSendReportWeekly(ctx context.Context) {
 }
 
 func (s *ServiceHandler) runScheduledReports(ctx context.Context, mode string) {
+	now := s.cfg.Now()
 	var q string
+	var cutoff string
 	if mode == "weekly" {
+		cutoff = now.AddDate(0, 0, -6).Format("2006-01-02")
 		q = `SELECT report_id, user_id, schedule_email_address, name, type, ignore_empty_reports,
 		            format, show_coordinates, show_addresses, zones_addresses, stop_duration,
 		            speed_limit, imei, zone_ids, sensor_names, data_items, other
 		     FROM gs_user_reports
-		     WHERE schedule_period LIKE '%w%' AND dt_schedule_w < DATE_SUB(UTC_DATE(), INTERVAL 6 DAY)`
+		     WHERE schedule_period LIKE '%w%' AND dt_schedule_w < ?`
 	} else {
+		cutoff = now.Format("2006-01-02")
 		q = `SELECT report_id, user_id, schedule_email_address, name, type, ignore_empty_reports,
 		            format, show_coordinates, show_addresses, zones_addresses, stop_duration,
 		            speed_limit, imei, zone_ids, sensor_names, data_items, other
 		     FROM gs_user_reports
-		     WHERE schedule_period LIKE '%d%' AND dt_schedule_d < UTC_DATE()`
+		     WHERE schedule_period LIKE '%d%' AND dt_schedule_d < ?`
 	}
 
-	rows, err := s.db.QueryContext(ctx, q)
+	rows, err := s.db.QueryContext(ctx, q, cutoff)
 	if err != nil {
 		return
 	}
@@ -1368,9 +1395,8 @@ func (s *ServiceHandler) runScheduledReports(ctx context.Context, mode string) {
 	}
 	_ = rows.Close()
 
-	nowUTC := time.Now().UTC()
-	nowStr := nowUTC.Format(TimeFormat)
-	todayMidnight := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	nowStr := now.Format(TimeFormat)
+	todayMidnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 
 	var batch []scheduledReport
 	for _, r := range all {
@@ -1381,7 +1407,7 @@ func (s *ServiceHandler) runScheduledReports(ctx context.Context, mode string) {
 
 		if mode == "weekly" {
 			// Previous week's Monday to this week's Monday
-			offsetToMonday := (int(nowUTC.Weekday()) + 6) % 7
+			offsetToMonday := (int(now.Weekday()) + 6) % 7
 			thisMonday := todayMidnight.AddDate(0, 0, -offsetToMonday)
 			prevMonday := thisMonday.AddDate(0, 0, -7)
 			r.dtf = prevMonday.Format("2006-01-02") + " 00:00:00"
@@ -1464,7 +1490,8 @@ func (s *ServiceHandler) dispatchReportBatch(ctx context.Context, reports []sche
 // =========================================================================
 
 func (s *ServiceHandler) serviceCheckAccountDateLimit(ctx context.Context) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE gs_users SET active='false' WHERE account_expire='true' AND account_expire_dt <= UTC_DATE()`)
+	now := s.cfg.Now()
+	_, _ = s.db.ExecContext(ctx, `UPDATE gs_users SET active='false' WHERE account_expire='true' AND account_expire_dt <= ?`, now.Format("2006-01-02"))
 
 	if !s.cfg.NotifyAccountExpire {
 		return
@@ -1498,13 +1525,13 @@ func (s *ServiceHandler) serviceCheckAccountDateLimit(ctx context.Context) {
 	}
 	_ = rows.Close()
 
-	todayUTC := time.Now().UTC().Truncate(24 * time.Hour)
+	todayDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	for _, u := range users {
 		tExp, err := time.Parse("2006-01-02", strings.TrimSpace(u.expireDt))
 		if err != nil {
 			continue
 		}
-		days := tExp.Sub(todayUTC).Hours() / 24.0
+		days := tExp.Sub(todayDate).Hours() / 24.0
 		if days <= float64(s.cfg.NotifyAccountExpirePeriod) {
 			if u.notifySent != "true" {
 				tpl := s.notifier.GetDefaultTemplate(ctx, "expiring_account", u.lang)
@@ -1520,7 +1547,8 @@ func (s *ServiceHandler) serviceCheckAccountDateLimit(ctx context.Context) {
 }
 
 func (s *ServiceHandler) serviceCheckObjectDateLimit(ctx context.Context) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE gs_objects SET active='false' WHERE active='true' AND object_expire='true' AND object_expire_dt <= UTC_DATE()`)
+	now := s.cfg.Now()
+	_, _ = s.db.ExecContext(ctx, `UPDATE gs_objects SET active='false' WHERE active='true' AND object_expire='true' AND object_expire_dt <= ?`, now.Format("2006-01-02"))
 
 	if !s.cfg.NotifyObjExpire {
 		return
@@ -1552,7 +1580,7 @@ func (s *ServiceHandler) serviceCheckObjectDateLimit(ctx context.Context) {
 	}
 	_ = rows.Close()
 
-	todayUTC := time.Now().UTC().Truncate(24 * time.Hour)
+	todayDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	for _, u := range users {
 		objRows, err := s.db.QueryContext(ctx, `
 			SELECT CAST(gs_objects.object_expire_dt AS CHAR)
@@ -1569,7 +1597,7 @@ func (s *ServiceHandler) serviceCheckObjectDateLimit(ctx context.Context) {
 			var expDt sql.NullString
 			if err := objRows.Scan(&expDt); err == nil {
 				if tExp, err := time.Parse("2006-01-02", strings.TrimSpace(expDt.String)); err == nil {
-					if tExp.Sub(todayUTC).Hours()/24.0 <= float64(s.cfg.NotifyObjExpirePeriod) {
+					if tExp.Sub(todayDate).Hours()/24.0 <= float64(s.cfg.NotifyObjExpirePeriod) {
 						notify = true
 						break
 					}
@@ -1601,18 +1629,24 @@ func (s *ServiceHandler) serviceClearVarious(ctx context.Context) {
 		return
 	}
 
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_failed_logins WHERE dt_login < DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_account_recover WHERE dt_recover < DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_usage WHERE dt_usage < DATE_SUB(UTC_DATE(), INTERVAL 6 DAY)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_object_cmd_exec WHERE dt_cmd < DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_push_queue WHERE dt_push < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 12 HOUR)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_email_queue WHERE dt_email < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 12 HOUR)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_sms_queue WHERE dt_sms < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 12 HOUR)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_webhook_queue WHERE dt_webhook < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 12 HOUR)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_sms_gateway_app WHERE dt_sms < DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)`)
+	cutoff1Day := s.cfg.DateSubStr(1)
+	cutoff6Days := s.cfg.DateSubStr(6)
+	cutoff30Days := s.cfg.DateSubStr(30)
+	cutoff12Hours := s.cfg.TimeSubStr(12 * time.Hour)
+	cutoffHistory := s.cfg.DateSubStr(s.cfg.HistoryPeriod)
+
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_failed_logins WHERE dt_login < ?`, cutoff1Day)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_account_recover WHERE dt_recover < ?`, cutoff1Day)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_usage WHERE dt_usage < ?`, cutoff6Days)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_object_cmd_exec WHERE dt_cmd < ?`, cutoff1Day)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_push_queue WHERE dt_push < ?`, cutoff12Hours)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_email_queue WHERE dt_email < ?`, cutoff12Hours)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_sms_queue WHERE dt_sms < ?`, cutoff12Hours)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_webhook_queue WHERE dt_webhook < ?`, cutoff12Hours)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_sms_gateway_app WHERE dt_sms < ?`, cutoff1Day)
 
 	// Delete old generated report files & rows
-	if rows, err := s.db.QueryContext(ctx, `SELECT report_id, report_file FROM gs_user_reports_generated WHERE dt_report < DATE_SUB(UTC_DATE(), INTERVAL 30 DAY)`); err == nil {
+	if rows, err := s.db.QueryContext(ctx, `SELECT report_id, report_file FROM gs_user_reports_generated WHERE dt_report < ?`, cutoff30Days); err == nil {
 		type repItem struct {
 			id   int64
 			file string
@@ -1635,14 +1669,14 @@ func (s *ServiceHandler) serviceClearVarious(ctx context.Context) {
 		}
 	}
 
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_last_events_data WHERE dt_tracker < DATE_SUB(UTC_DATE(), INTERVAL 6 DAY)`)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_events_data WHERE dt_tracker < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, s.cfg.HistoryPeriod)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_object_tasks WHERE dt_task < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, s.cfg.HistoryPeriod)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_rilogbook_data WHERE dt_tracker < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, s.cfg.HistoryPeriod)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_dtc_data WHERE dt_tracker < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, s.cfg.HistoryPeriod)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_last_events_data WHERE dt_tracker < ?`, cutoff6Days)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_user_events_data WHERE dt_tracker < ?`, cutoffHistory)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_object_tasks WHERE dt_task < ?`, cutoffHistory)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_rilogbook_data WHERE dt_tracker < ?`, cutoffHistory)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM gs_dtc_data WHERE dt_tracker < ?`, cutoffHistory)
 
 	// Delete old camera image files & rows
-	if rows, err := s.db.QueryContext(ctx, `SELECT img_id, img_file FROM gs_object_img WHERE dt_tracker < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, s.cfg.HistoryPeriod); err == nil {
+	if rows, err := s.db.QueryContext(ctx, `SELECT img_id, img_file FROM gs_object_img WHERE dt_tracker < ?`, cutoffHistory); err == nil {
 		type imgItem struct {
 			id   int64
 			file string
@@ -1676,16 +1710,18 @@ func (s *ServiceHandler) serviceClearHistory(ctx context.Context) {
 		batchSize = 10000
 	}
 
+	cutoffHistory := s.cfg.DateSubStr(s.cfg.HistoryPeriod)
+
 	if s.cfg.NewTableStructure {
 		// Chunked delete to prevent long InnoDB table/gap locks
-		q := fmt.Sprintf(`DELETE FROM gs_object_data WHERE dt_tracker < DATE_SUB(UTC_DATE(), INTERVAL ? DAY) LIMIT %d`, batchSize)
+		q := fmt.Sprintf(`DELETE FROM gs_object_data WHERE dt_tracker < ? LIMIT %d`, batchSize)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			default:
 			}
-			res, err := s.db.ExecContext(ctx, q, s.cfg.HistoryPeriod)
+			res, err := s.db.ExecContext(ctx, q, cutoffHistory)
 			if err != nil {
 				log.Printf("[WARN] serviceClearHistory err: %v", err)
 				return
@@ -1713,8 +1749,8 @@ func (s *ServiceHandler) serviceClearHistory(ctx context.Context) {
 	_ = rows.Close()
 
 	for _, imei := range imeis {
-		q := fmt.Sprintf(`DELETE FROM gs_object_data_%s WHERE dt_tracker < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, imei)
-		_, _ = s.db.ExecContext(ctx, q, s.cfg.HistoryPeriod)
+		q := fmt.Sprintf(`DELETE FROM gs_object_data_%s WHERE dt_tracker < ?`, imei)
+		_, _ = s.db.ExecContext(ctx, q, cutoffHistory)
 	}
 }
 
@@ -1740,7 +1776,7 @@ func (s *ServiceHandler) serverCleanupUsers(ctx context.Context, days int) {
 		  AND privileges NOT LIKE '%admin%'
 		  AND privileges NOT LIKE '%manager%'
 		  AND privileges NOT LIKE '%subuser%'
-		  AND dt_login < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, days)
+		  AND dt_login < ?`, s.cfg.DateSubStr(days))
 	if err != nil {
 		return
 	}
@@ -1776,7 +1812,7 @@ func (s *ServiceHandler) serverCleanupUsers(ctx context.Context, days int) {
 func (s *ServiceHandler) serverCleanupObjectsNotActivated(ctx context.Context, days int) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT imei FROM gs_objects
-		WHERE active='false' AND object_expire='true' AND object_expire_dt < DATE_SUB(UTC_DATE(), INTERVAL ? DAY)`, days)
+		WHERE active='false' AND object_expire='true' AND object_expire_dt < ?`, s.cfg.DateSubStr(days))
 	if err != nil {
 		return
 	}

@@ -313,8 +313,8 @@ func (e *EventEngine) eventTracker(ctx context.Context, ed UserEventRow, ud Even
 }
 
 func (e *EventEngine) eventConnection(ctx context.Context, ed UserEventRow, ud EventUserRow, od EventObjectRow, loc EventLoc) {
-	now := time.Now().UTC()
-	tServer, ok := ParseTrackerTime(loc.DtServer)
+	now := e.cfg.Now()
+	tServer, ok := ParseTimeInLocation(loc.DtServer, e.cfg.Loc())
 	if !ok {
 		return
 	}
@@ -367,8 +367,8 @@ func (e *EventEngine) eventGPS(ctx context.Context, ed UserEventRow, ud EventUse
 
 	if ed.Type == "gpsno" {
 		mins, _ := strconv.Atoi(strings.TrimSpace(ed.CheckedValue))
-		cutoff := time.Now().UTC().Add(-time.Duration(mins) * time.Minute)
-		tTracker, ok := ParseTrackerTime(loc.DtTracker)
+		cutoff := e.cfg.Now().Add(-time.Duration(mins) * time.Minute)
+		tTracker, ok := ParseTimeInLocation(loc.DtTracker, e.cfg.Loc())
 		if loc.LocValid == 0 && ok && tTracker.Before(cutoff) {
 			if e.getEventStatus(ctx, ed.EventID, loc.IMEI) == "-1" {
 				e.setEventStatus(ctx, ed.EventID, loc.IMEI, "1")
@@ -383,16 +383,17 @@ func (e *EventEngine) eventGPS(ctx context.Context, ed UserEventRow, ud EventUse
 }
 
 func (e *EventEngine) eventStoppedMovingEngidle(ctx context.Context, ed UserEventRow, ud EventUserRow, od EventObjectRow, loc EventLoc) {
-	dtLastStop := ParseUnixOrZero(loc.DtLastStop)
-	dtLastIdle := ParseUnixOrZero(loc.DtLastIdle)
-	dtLastMove := ParseUnixOrZero(loc.DtLastMove)
+	tzLoc := e.cfg.Loc()
+	dtLastStop := ParseUnixInLocation(loc.DtLastStop, tzLoc)
+	dtLastIdle := ParseUnixInLocation(loc.DtLastIdle, tzLoc)
+	dtLastMove := ParseUnixInLocation(loc.DtLastMove, tzLoc)
 
 	if dtLastStop <= 0 && dtLastMove <= 0 {
 		return
 	}
 
 	mins, _ := strconv.Atoi(strings.TrimSpace(ed.CheckedValue))
-	cutoffUnix := time.Now().UTC().Add(-time.Duration(mins) * time.Minute).Unix()
+	cutoffUnix := e.cfg.Now().Add(-time.Duration(mins) * time.Minute).Unix()
 
 	var triggered bool
 	switch ed.Type {
@@ -826,7 +827,7 @@ func (e *EventEngine) EventNotify(ctx context.Context, ed UserEventRow, ud Event
 		}
 	}
 
-	dtCheck := ApplyUserTimezone(loc.DtServer, ud.Timezone, ud.DST, ud.DSTStart, ud.DSTEnd)
+	dtCheck := ApplyUserTimezoneFromLocation(loc.DtServer, e.cfg.Loc(), ud.Timezone, ud.DST, ud.DSTStart, ud.DSTEnd)
 	if !CheckEventWeekDays(dtCheck, ed.WeekDays) {
 		return
 	}
@@ -846,7 +847,7 @@ func (e *EventEngine) EventNotify(ctx context.Context, ed UserEventRow, ud Event
 	}
 	_, _ = e.db.ExecContext(ctx,
 		`UPDATE gs_user_events_status SET dt_server=? WHERE event_id=? AND imei=?`,
-		time.Now().UTC().Format(TimeFormat), ed.EventID, imei,
+		e.cfg.NowStr(), ed.EventID, imei,
 	)
 
 	atomic.AddUint64(&e.stats.EventsTriggered, 1)
@@ -1016,8 +1017,8 @@ func (e *EventEngine) eventNotifyTemplate(ctx context.Context, tplType string, e
 		strconv.FormatFloat(loc.Lat, 'f', -1, 64),
 		strconv.FormatFloat(loc.Lng, 'f', -1, 64),
 	)
-	dtServer := ApplyUserTimezone(loc.DtServer, ud.Timezone, ud.DST, ud.DSTStart, ud.DSTEnd)
-	dtTracker := ApplyUserTimezone(loc.DtTracker, ud.Timezone, ud.DST, ud.DSTStart, ud.DSTEnd)
+	dtServer := ApplyUserTimezoneFromLocation(loc.DtServer, e.cfg.Loc(), ud.Timezone, ud.DST, ud.DSTStart, ud.DSTEnd)
+	dtTracker := ApplyUserTimezoneFromLocation(loc.DtTracker, e.cfg.Loc(), ud.Timezone, ud.DST, ud.DSTStart, ud.DSTEnd)
 
 	unitDist := ParseUserDistanceUnit(ud.Units)
 	speed := fmt.Sprintf("%s %s", strconv.FormatFloat(ConvSpeedUnits(loc.Speed, "km", unitDist), 'f', 0, 64), SpeedUnitLabel(unitDist))
@@ -1155,11 +1156,11 @@ func (e *EventEngine) checkEventDurationFromLast(ctx context.Context, ed UserEve
 	if err != nil {
 		return true
 	}
-	tPrev, ok := ParseTrackerTime(dtServer.String)
+	tPrev, ok := ParseTimeInLocation(dtServer.String, e.cfg.Loc())
 	if !ok {
 		return true
 	}
-	cutoff := time.Now().UTC().Add(-time.Duration(ed.DurationFromLastEventMinutes) * time.Minute)
+	cutoff := e.cfg.Now().Add(-time.Duration(ed.DurationFromLastEventMinutes) * time.Minute)
 	return tPrev.Before(cutoff)
 }
 

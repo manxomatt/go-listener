@@ -125,12 +125,21 @@ func TestServiceHandlerAuth(t *testing.T) {
 		t.Fatalf("expected Incorrect hardware key., got %q", recBad.Body.String())
 	}
 
-	// Valid key with noop op -> returns OK
+	// Valid key with noop op (JSON) -> returns OK
 	reqOK := httptest.NewRequest(http.MethodPost, "/server/s_service.php", bytes.NewBufferString(`{"key":"SECRET_HW_KEY","op":"ping_noop"}`))
 	recOK := httptest.NewRecorder()
 	sh.ServeHTTP(recOK, reqOK)
 	if recOK.Body.String() != "OK" {
 		t.Fatalf("expected OK, got %q", recOK.Body.String())
+	}
+
+	// Valid key with form-urlencoded body (standard PHP $_POST from GPS-Server.exe) -> returns OK
+	reqForm := httptest.NewRequest(http.MethodPost, "/server/s_service.php", bytes.NewBufferString(`key=SECRET_HW_KEY&op=ping_noop`))
+	reqForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recForm := httptest.NewRecorder()
+	sh.ServeHTTP(recForm, reqForm)
+	if recForm.Body.String() != "OK" {
+		t.Fatalf("expected OK for form-urlencoded POST, got %q", recForm.Body.String())
 	}
 }
 
@@ -143,5 +152,63 @@ func TestBuildMIMEEmail(t *testing.T) {
 	withAtt := string(buildMIMEEmail("from@example.com", "GSI S2", []string{"a@example.com"}, "Backup", "See attached", "database_backup.sql", []byte("SELECT 1;")))
 	if !strings.Contains(withAtt, "multipart/mixed") || !strings.Contains(withAtt, "database_backup.sql") {
 		t.Fatalf("unexpected attachment MIME email: %s", withAtt)
+	}
+}
+
+func TestParseTimezoneAndConversion(t *testing.T) {
+	cases := []struct {
+		input      string
+		wantOffset int
+		wantErr    bool
+	}{
+		{"", 0, false},
+		{"UTC", 0, false},
+		{"Asia/Jakarta", 7 * 3600, false},
+		{"Asia/Makassar", 8 * 3600, false},
+		{"Asia/Jayapura", 9 * 3600, false},
+		{"UTC+7", 7 * 3600, false},
+		{"UTC+07:00", 7 * 3600, false},
+		{"+07:00", 7 * 3600, false},
+		{"+7", 7 * 3600, false},
+		{"GMT-5", -5 * 3600, false},
+		{"UTC+5:30", 5*3600 + 30*60, false},
+		{"Invalid/Zone", 0, true},
+		{"UTC+20", 0, true},
+	}
+
+	ref, _ := ParseTrackerTime("2026-06-15 10:00:00")
+	for _, tc := range cases {
+		loc, err := ParseTimezone(tc.input)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("ParseTimezone(%q): expected error, got nil", tc.input)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseTimezone(%q): unexpected error: %v", tc.input, err)
+		}
+		_, gotOffset := ref.In(loc).Zone()
+		if gotOffset != tc.wantOffset {
+			t.Fatalf("ParseTimezone(%q): expected offset %d, got %d", tc.input, tc.wantOffset, gotOffset)
+		}
+	}
+
+	wib, err := ParseTimezone("Asia/Jakarta")
+	if err != nil {
+		t.Fatalf("unexpected error loading Asia/Jakarta: %v", err)
+	}
+	if got := ConvertUTCToLocation("2026-06-15 10:00:00", wib); got != "2026-06-15 17:00:00" {
+		t.Fatalf("expected 2026-06-15 17:00:00, got %s", got)
+	}
+
+	// Ensure ApplyUserTimezoneFromLocation does NOT double-offset when stored time is already WIB
+	gotSame := ApplyUserTimezoneFromLocation("2026-06-15 17:00:00", wib, "+ 7 hour", "false", "", "")
+	if gotSame != "2026-06-15 17:00:00" {
+		t.Fatalf("expected no double-offset (2026-06-15 17:00:00), got %s", gotSame)
+	}
+	gotWITA := ApplyUserTimezoneFromLocation("2026-06-15 17:00:00", wib, "+ 8 hour", "false", "", "")
+	if gotWITA != "2026-06-15 18:00:00" {
+		t.Fatalf("expected WITA 2026-06-15 18:00:00, got %s", gotWITA)
 	}
 }

@@ -2,15 +2,23 @@ package main
 
 import (
 	"bufio"
+	"fmt"
+	"log"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
+	_ "time/tzdata"
 )
 
 type Config struct {
 	ListenAddr             string
 	WorkerConcurrency      int
 	QueueSize              int
+	Timezone               string
+	Location               *time.Location
 	DBHost                 string
 	DBPort                 string
 	DBName                 string
@@ -33,6 +41,7 @@ type Config struct {
 	UseNativeEvents        bool
 	TraceIMEIs             string
 	TraceLogFile           string
+	LogFile                string
 
 	// s_service.php & s_events.php settings
 	HWKey                                string
@@ -100,12 +109,26 @@ func LoadEnvFile(filename string) {
 }
 
 func LoadConfig() Config {
-	LoadEnvFile(".env")
+	if _, err := os.Stat(".env"); err == nil {
+		LoadEnvFile(".env")
+	} else if exePath, err := os.Executable(); err == nil {
+		LoadEnvFile(filepath.Join(filepath.Dir(exePath), ".env"))
+	}
+
+	tzName := strings.TrimSpace(getEnv("TIMEZONE", "UTC"))
+	loc, err := ParseTimezone(tzName)
+	if err != nil {
+		log.Printf("[WARN] Invalid TIMEZONE=%q (%v), falling back to UTC", tzName, err)
+		tzName = "UTC"
+		loc = time.UTC
+	}
 
 	return Config{
 		ListenAddr:             getEnv("LISTEN_ADDR", ":8090"),
 		WorkerConcurrency:      getEnvInt("WORKER_CONCURRENCY", 16),
 		QueueSize:              getEnvInt("QUEUE_SIZE", 5000),
+		Timezone:               tzName,
+		Location:               loc,
 		DBHost:                 getEnv("DB_HOST", "127.0.0.1"),
 		DBPort:                 getEnv("DB_PORT", "3306"),
 		DBName:                 getEnv("DB_NAME", "gs_gpstrace"),
@@ -128,6 +151,7 @@ func LoadConfig() Config {
 		UseNativeEvents:        getEnvBool("USE_NATIVE_EVENTS", false),
 		TraceIMEIs:             getEnv("TRACE_IMEIS", ""),
 		TraceLogFile:           getEnv("TRACE_LOG_FILE", ""),
+		LogFile:                getEnv("LOG_FILE", ""),
 
 		HWKey:                                getEnv("HW_KEY", ""),
 		EnableServiceScheduler:               getEnvBool("ENABLE_SERVICE_SCHEDULER", false),
@@ -190,4 +214,82 @@ func getEnvBool(key string, fallback bool) bool {
 		return vLower == "true" || vLower == "1" || vLower == "yes"
 	}
 	return fallback
+}
+
+var tzOffsetRegex = regexp.MustCompile(`(?i)^(?:(?:utc|gmt)\s*)?([+-])\s*(\d{1,2})(?::?(\d{2}))?$`)
+
+// ParseTimezone parses an IANA timezone name (e.g. "Asia/Jakarta") or a fixed offset
+// (e.g. "UTC+7", "UTC+07:00", "+07:00", "+7", "GMT-5") into a *time.Location.
+func ParseTimezone(tz string) (*time.Location, error) {
+	tz = strings.TrimSpace(tz)
+	if tz == "" || strings.EqualFold(tz, "UTC") || strings.EqualFold(tz, "GMT") || strings.EqualFold(tz, "Z") {
+		return time.UTC, nil
+	}
+
+	if loc, err := time.LoadLocation(tz); err == nil {
+		return loc, nil
+	}
+
+	if m := tzOffsetRegex.FindStringSubmatch(tz); len(m) > 0 {
+		sign := 1
+		if m[1] == "-" {
+			sign = -1
+		}
+		hours, _ := strconv.Atoi(m[2])
+		mins := 0
+		if m[3] != "" {
+			mins, _ = strconv.Atoi(m[3])
+		}
+		if hours > 14 || mins > 59 || (hours == 14 && mins > 0) {
+			return nil, fmt.Errorf("offset out of range: %s", tz)
+		}
+		offsetSec := sign * (hours*3600 + mins*60)
+		var label string
+		if mins == 0 {
+			label = fmt.Sprintf("UTC%s%d", m[1], hours)
+		} else {
+			label = fmt.Sprintf("UTC%s%02d:%02d", m[1], hours, mins)
+		}
+		return time.FixedZone(label, offsetSec), nil
+	}
+
+	return nil, fmt.Errorf("unknown timezone: %s", tz)
+}
+
+// Loc returns the configured *time.Location, defaulting to time.UTC.
+func (c Config) Loc() *time.Location {
+	if c.Location != nil {
+		return c.Location
+	}
+	if strings.TrimSpace(c.Timezone) != "" {
+		if loc, err := ParseTimezone(c.Timezone); err == nil {
+			return loc
+		}
+	}
+	return time.UTC
+}
+
+// Now returns the current time in the configured timezone.
+func (c Config) Now() time.Time {
+	return time.Now().In(c.Loc())
+}
+
+// NowStr returns the current timestamp formatted as "YYYY-MM-DD HH:MM:SS" in the configured timezone.
+func (c Config) NowStr() string {
+	return c.Now().Format(TimeFormat)
+}
+
+// TodayStr returns today's date formatted as "YYYY-MM-DD" in the configured timezone.
+func (c Config) TodayStr() string {
+	return c.Now().Format("2006-01-02")
+}
+
+// DateSubStr returns today minus N days formatted as "YYYY-MM-DD" in the configured timezone.
+func (c Config) DateSubStr(days int) string {
+	return c.Now().AddDate(0, 0, -days).Format("2006-01-02")
+}
+
+// TimeSubStr returns now minus duration d formatted as "YYYY-MM-DD HH:MM:SS" in the configured timezone.
+func (c Config) TimeSubStr(d time.Duration) string {
+	return c.Now().Add(-d).Format(TimeFormat)
 }
